@@ -7,7 +7,7 @@
 //!     just preview status "KUROKKU" "192.168.1.50"
 //!     just preview info                          # the info screen, sample values
 //!     just preview splash [@ms]                  # boot splash (fully lit at @1500)
-//!     just preview anim pong [@ms]               # an animation (see widget::anim)
+//!     just preview anim pong [@ms]               # an animation (see widget::anim), e.g. chess @30000
 //!
 //! Output defaults to target/preview/<kind>.png. `@ms` renders a scrolling
 //! message as it looks that many milliseconds in. For clocks, `change` shows
