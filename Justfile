@@ -36,14 +36,20 @@ _flash profile port:
     set -euo pipefail
     shopt -s nullglob
     dir=target/riscv32imac-esp-espidf/{{profile}}
-    boot=($dir/bootloader.bin $dir/build/esp-idf-sys*/out/build/bootloader/bootloader.bin $dir/build/esp-idf-sys/*/out/build/bootloader/bootloader.bin)
-    [ ${#boot[@]} -gt 0 ] || { echo "bootloader.bin not found — build first"; exit 1; }
+    # Take the newest that exists: nullglob drops unmatched globs but not the
+    # literal path, and stale esp-idf-sys hash dirs keep old bootloaders.
+    boot=
+    for b in $dir/bootloader.bin $dir/build/esp-idf-sys*/out/build/bootloader/bootloader.bin $dir/build/esp-idf-sys/*/out/build/bootloader/bootloader.bin; do
+        if [ -f "$b" ] && { [ -z "$boot" ] || [ "$b" -nt "$boot" ]; }; then boot=$b; fi
+    done
+    [ -n "$boot" ] || { echo "bootloader.bin not found — build first"; exit 1; }
+    echo "bootloader: $boot"
     port_arg="{{ if port != "" { "--port " + port } else { "" } }}"
     # Fonts and artwork go to assets_0 (src/assets.rs); the firmware maps
     # whichever assets slot matches the pack it was built with.
     espflash write-bin $port_arg 0x620000 $dir/assets.bin
     espflash flash $port_arg \
-        --bootloader "${boot[0]}" \
+        --bootloader "$boot" \
         --partition-table partitions.csv \
         --erase-data-parts ota \
         $dir/amoled-kurokku-esp \
