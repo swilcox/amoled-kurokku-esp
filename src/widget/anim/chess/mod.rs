@@ -2,7 +2,8 @@
 //! seen from behind White. Pieces hop from square to square, captured men
 //! pop off, the last move's squares light up, and a checked king's square
 //! glows red; each move is captioned in notation and in words. After the
-//! mate it holds, fades and starts over.
+//! mate it holds, then the board resets itself — pieces hop home a few at a
+//! time, captured ones pop back up — and the game starts over.
 //!
 //! The pieces are ray-traced at build time from this camera, one sprite per
 //! kind, color and rank (`build_support/chess.rs`). The board is worked out
@@ -23,15 +24,27 @@ use crate::gfx::{blend565_8, Canvas, Rect, Scene, SCREEN};
 use crate::sprites::chess::{Sprite, KEY, PIECES};
 
 /// Timeline, ms: the starting position, each ply (moving, then a pause to
-/// read the caption), the final position, and the fade before a replay.
+/// read the caption), the final position, and the reset before a replay.
+/// Pieces head home `RESET_STAGGER` apart, each hop taking `RESET_HOP`;
+/// only a few are ever in the air, so every frame stays cheap.
 const INTRO: u32 = 3500;
 const MOVE: u32 = 1100;
 const PAUSE: u32 = 1300;
 const PLY: u32 = MOVE + PAUSE;
-const HOLD: u32 = 8000;
-const FADE: u32 = 900;
+const HOLD: u32 = 7000;
+const RESET_STAGGER: u32 = 320;
+const RESET_HOP: u32 = 750;
 const GAME: u32 = INTRO + PLIES.len() as u32 * PLY;
-pub const CYCLE: u32 = GAME + HOLD + FADE;
+
+/// How long the reset takes: until the last man is home.
+fn reset_ms() -> u32 {
+    plan().len() as u32 * RESET_STAGGER + RESET_HOP
+}
+
+/// The whole cycle, ms.
+pub fn cycle() -> u32 {
+    GAME + HOLD + reset_ms()
+}
 
 /// Caption: two centered lines above the board.
 const LINE1: i32 = 54;
@@ -125,24 +138,87 @@ fn king_square(pos: &Position, white: bool) -> Square {
     pos.men.iter().find(|m| m.alive && m.kind == Kind::King && m.white == white).map_or(0, |m| m.square)
 }
 
+/// The order men go home after the game: each man not already on its
+/// starting square, with where it stands (None if it was captured) and its
+/// home. A man goes once its home is free; any cycle is broken by order.
+fn reset_plan() -> Vec<(usize, Option<Square>, Square)> {
+    let end = Position::after(PLIES.len());
+    let home = Position::start();
+    let mut occupied = [false; 64];
+    for m in end.men.iter().filter(|m| m.alive) {
+        occupied[m.square as usize] = true;
+    }
+    let mut todo: Vec<usize> =
+        (0..MEN).filter(|&i| !end.men[i].alive || end.men[i].square != home.men[i].square).collect();
+    let mut plan = Vec::with_capacity(todo.len());
+    while !todo.is_empty() {
+        let pick = todo.iter().position(|&i| !occupied[home.men[i].square as usize]).unwrap_or(0);
+        let i = todo.remove(pick);
+        let from = end.men[i].alive.then_some(end.men[i].square);
+        if let Some(f) = from {
+            occupied[f as usize] = false;
+        }
+        occupied[home.men[i].square as usize] = true;
+        plan.push((i, from, home.men[i].square));
+    }
+    plan
+}
+
+/// `reset_plan`, worked out once.
+fn plan() -> &'static [(usize, Option<Square>, Square)] {
+    static PLAN: std::sync::OnceLock<Vec<(usize, Option<Square>, Square)>> = std::sync::OnceLock::new();
+    PLAN.get_or_init(reset_plan)
+}
+
+/// The board putting itself back, `t` ms into the reset.
+fn resetting(t: u32) -> [Option<Drawn>; MEN] {
+    let home = at_rest(&Position::start(), 255);
+    let mut men = at_rest(&Position::after(PLIES.len()), 255);
+    for (k, &(i, from, to)) in plan().iter().enumerate() {
+        let start = k as u32 * RESET_STAGGER;
+        if t < start {
+            continue;
+        }
+        let p = (t - start) as f32 / RESET_HOP as f32;
+        let mut d = home[i].unwrap();
+        if p < 1.0 {
+            match from {
+                Some(from) => {
+                    let hop = hop_height(d.kind, from, to);
+                    travel(&mut d, from, to, p, hop);
+                }
+                // Captured men pop back up, the reverse of being taken.
+                None => {
+                    let k = smooth(p);
+                    d.alpha = (255.0 * k) as u8;
+                    d.lift = 0.45 * (1.0 - k);
+                }
+            }
+        }
+        men[i] = (d.alpha > 0).then_some(d);
+    }
+    men
+}
+
 /// What's on screen `t` ms into a cycle.
 fn frame_at(t: u32) -> Frame {
-    let t = t % CYCLE;
+    let t = t % cycle();
     if t < INTRO {
-        let alpha = (t * 255 / FADE).min(255) as u8;
-        return Frame { men: at_rest(&Position::start(), alpha), marked: None, check: None, caption: Caption::Title };
+        return Frame { men: at_rest(&Position::start(), 255), marked: None, check: None, caption: Caption::Title };
+    }
+    if t >= GAME + HOLD {
+        return Frame { men: resetting(t - GAME - HOLD), marked: None, check: None, caption: Caption::Mate };
     }
     if t >= GAME {
         let pos = Position::after(PLIES.len());
         let since = t - GAME;
-        let alpha = if since < HOLD { 255 } else { (255 - (since - HOLD) * 255 / FADE) as u8 };
         let last = PLIES[PLIES.len() - 1];
         // The mated king's square pulses.
         let phase = since as f32 / 1400.0 * core::f32::consts::TAU;
-        let glow = ((150.0 + 90.0 * phase.sin()) * alpha as f32 / 255.0) as u8;
+        let glow = (150.0 + 90.0 * phase.sin()) as u8;
         return Frame {
-            men: at_rest(&pos, alpha),
-            marked: (alpha == 255).then_some((last.from, last.to)),
+            men: at_rest(&pos, 255),
+            marked: Some((last.from, last.to)),
             check: Some((king_square(&pos, false), glow & !7)),
             caption: Caption::Mate,
         };
@@ -659,14 +735,28 @@ impl Chess {
     }
 }
 
-/// Merge overlapping rectangles, so nothing is painted twice.
+/// Where the caption's two lines can put ink.
+fn caption_rect(lines: &(String, String)) -> Rect {
+    let w = TEXT_S.text_width(&lines.0).max(TEXT_XS.text_width(&lines.1)) / 2 + 6;
+    let cx = LCD_W as i32 / 2;
+    Rect::new(cx - w, CAPTION.y0, cx + w, CAPTION.y1)
+}
+
+fn area(r: &Rect) -> i64 {
+    r.width() as i64 * r.height() as i64
+}
+
+/// Merge overlapping rectangles where their union costs no more than
+/// painting both, so overlaps aren't painted twice. Others stay separate:
+/// merging, say, the caption with a piece down the board would repaint
+/// everything between them.
 fn merge(mut v: Vec<Rect>) -> Vec<Rect> {
     let mut i = 0;
     while i < v.len() {
         let mut grown = false;
         let mut j = i + 1;
         while j < v.len() {
-            if v[i].intersect(&v[j]).is_some() {
+            if v[i].intersect(&v[j]).is_some() && area(&v[i].union(&v[j])) <= area(&v[i]) + area(&v[j]) {
                 v[i] = v[i].union(&v[j]);
                 v.swap_remove(j);
                 grown = true;
@@ -689,8 +779,12 @@ impl Widget for Chess {
             frame.men.iter().enumerate().filter_map(|(i, d)| d.as_ref().map(|d| (i, place(&self.view, d)))).collect();
         placed.sort_by(|a, b| b.1.z.total_cmp(&a.1.z));
         let caption_changed = self.drawn.as_ref().is_none_or(|(f, _)| f.caption != frame.caption);
+        // Only as wide as the old and new text, not the whole strip.
+        let mut caption_dirty = None;
         if caption_changed {
+            let old = caption_rect(&self.lines);
             self.lines = caption_text(frame.caption);
+            caption_dirty = Some(old.union(&caption_rect(&self.lines)));
         }
 
         let dirty = match self.drawn.take() {
@@ -709,9 +803,7 @@ impl Widget for Chess {
                         dirty.push(self.square_rect(*s));
                     }
                 }
-                if caption_changed {
-                    dirty.push(CAPTION);
-                }
+                dirty.extend(caption_dirty);
                 merge(dirty)
             }
         };
@@ -756,17 +848,35 @@ mod tests {
     #[test]
     fn timeline() {
         assert_eq!(frame_at(0).caption, Caption::Title);
-        assert!(frame_at(0).men.iter().flatten().all(|d| d.alpha == 0));
-        assert!(frame_at(FADE).men.iter().flatten().all(|d| d.alpha == 255));
+        assert_eq!(frame_at(0).men, at_rest(&Position::start(), 255));
         // Halfway through 1. e4 the pawn is in the air between e2 and e4.
         let f = frame_at(INTRO + MOVE / 2);
         let pawn = f.men[12].unwrap();
         assert!(pawn.lift > 0.0 && pawn.z > -2.5 && pawn.z < -0.5, "{pawn:?}");
         assert_eq!(f.caption, Caption::Ply(0));
-        // After the mate everything fades, then the game starts again.
+        // After the mate the board resets itself, then the game starts again.
         assert_eq!(frame_at(GAME + 10).caption, Caption::Mate);
-        assert!(frame_at(CYCLE - 1).men.iter().flatten().all(|d| d.alpha < 5));
-        assert_eq!(frame_at(CYCLE), frame_at(0));
+        assert_eq!(frame_at(cycle() - 1).men, at_rest(&Position::start(), 255));
+        assert_ne!(frame_at(cycle() - RESET_HOP - 1).men, at_rest(&Position::start(), 255));
+        assert_eq!(frame_at(cycle()), frame_at(0));
+    }
+
+    #[test]
+    fn reset_lands_only_on_free_squares() {
+        let plan = reset_plan();
+        let end = Position::after(PLIES.len());
+        assert_eq!(plan.len(), (0..MEN).filter(|&i| end.men[i] != Position::start().men[i]).count());
+        assert!(plan.len() <= MEN);
+        // Replay the plan: nobody arrives on a square someone still holds.
+        let mut at: Vec<Option<Square>> = end.men.iter().map(|m| m.alive.then_some(m.square)).collect();
+        for (i, _, to) in &plan {
+            at[*i] = None;
+            assert!(!at.contains(&Some(*to)), "{i} lands on an occupied square");
+            at[*i] = Some(*to);
+        }
+        // Never more than a few men in the air at once.
+        let busy = |t: u32| (0..plan.len() as u32).filter(|k| t >= k * RESET_STAGGER && t < k * RESET_STAGGER + RESET_HOP).count();
+        assert!((0..reset_ms()).step_by(10).all(|t| busy(t) <= 3));
     }
 
     #[test]
@@ -799,7 +909,7 @@ mod tests {
             (0, INTRO + PLY),
             (INTRO + 6 * PLY, INTRO + 7 * PLY),
             (INTRO + 22 * PLY, INTRO + 23 * PLY),
-            (GAME + HOLD - 200, CYCLE),
+            (GAME + HOLD - 200, cycle() + 200),
         ];
         let steps = spans.into_iter().flat_map(|(a, b)| (a..b).step_by(60)).map(|ms| (ms, t));
         check_incremental(Box::new(Chess::new()), steps);
