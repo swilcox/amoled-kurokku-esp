@@ -274,35 +274,39 @@ fn kind_name(k: Kind) -> &'static str {
 /// The caption's two lines.
 fn caption_text(c: Caption) -> (String, String) {
     match c {
-        Caption::Title => ("The Opera Game".into(), "Morphy - Paris, 1858".into()),
-        Caption::Mate => ("Checkmate!".into(), "White wins in 17 moves".into()),
+        Caption::Title => (game::TITLE.into(), game::EVENT.into()),
+        Caption::Mate => ("Checkmate!".into(), game::RESULT.into()),
         Caption::Ply(n) => {
             let ply = &PLIES[n];
-            let mut pos = Position::after(n);
-            let before = pos.clone();
-            let played = pos.play(ply);
-            let mover = kind_name(before.men[played.mover].kind);
-            let words = match n {
-                18 => "Knight sacrifice!".into(),
-                22 => "Castles queenside".into(),
-                24 => "Rook sacrifice!".into(),
-                30 => "Queen sacrifice! Check!".into(),
-                32 => "Rook to d8: checkmate!".into(),
-                _ => {
-                    let to = &ply.san[ply.san.len() - 2 - ply.san.ends_with('+') as usize..][..2];
-                    let mut w = match played.captured {
-                        Some(c) => format!("{mover} takes {}", kind_name(before.men[c].kind).to_lowercase()),
-                        None => format!("{mover} to {to}"),
-                    };
-                    if ply.san.ends_with('+') {
-                        w.push_str(", check!");
-                    }
-                    w
-                }
+            let words = match ply.note {
+                Some(note) => note.into(),
+                None => plain_words(n),
             };
             (game::move_label(n), words)
         }
     }
+}
+
+/// A move in words: "Knight takes pawn, check!", "Castles queenside".
+fn plain_words(n: usize) -> String {
+    let ply = &PLIES[n];
+    let mut pos = Position::after(n);
+    let before = pos.clone();
+    let played = pos.play(ply);
+    let mover = kind_name(before.men[played.mover].kind);
+    let san = ply.san.trim_end_matches(['+', '#']);
+    let mut w = match (san, played.captured) {
+        ("O-O-O", _) => "Castles queenside".into(),
+        ("O-O", _) => "Castles kingside".into(),
+        (_, Some(c)) => format!("{mover} takes {}", kind_name(before.men[c].kind).to_lowercase()),
+        (_, None) => format!("{mover} to {}", &san[san.len() - 2..]),
+    };
+    if ply.san.ends_with('#') {
+        w.push_str(", checkmate!");
+    } else if ply.san.ends_with('+') {
+        w.push_str(", check!");
+    }
+    w
 }
 
 /// Per-row tables for the board: where each screen row meets the board's
@@ -884,6 +888,9 @@ mod tests {
         assert_eq!(caption_text(Caption::Ply(0)), ("1. e4".into(), "Pawn to e4".into()));
         assert_eq!(caption_text(Caption::Ply(7)).1, "Bishop takes knight");
         assert_eq!(caption_text(Caption::Ply(20)).1, "Bishop takes pawn, check!");
+        assert_eq!(caption_text(Caption::Ply(22)).1, "Castles queenside");
+        assert_eq!(caption_text(Caption::Ply(30)).1, "Queen sacrifice! Check!");
+        assert_eq!(caption_text(Caption::Ply(32)).1, "Rook to d8, checkmate!");
         for n in 0..PLIES.len() {
             let (a, b) = caption_text(Caption::Ply(n));
             assert!(TEXT_S.text_width(&a) < LCD_W as i32 && TEXT_XS.text_width(&b) < LCD_W as i32 - 20, "{a} / {b}");

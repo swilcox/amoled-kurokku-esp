@@ -36,19 +36,35 @@ pub const fn sq(name: &str) -> Square {
     (b[1] - b'1') * 8 + (b[0] - b'a')
 }
 
-/// One half-move: from and to, the rook's hop when castling, and how it's
-/// written.
+/// One half-move: from and to, the rook's hop when castling, how it's
+/// written, and an optional annotation shown in place of the plain words.
 #[derive(Clone, Copy, Debug)]
 pub struct Ply {
     pub from: Square,
     pub to: Square,
     pub rook: Option<(Square, Square)>,
     pub san: &'static str,
+    pub note: Option<&'static str>,
 }
 
 const fn ply(from: &str, to: &str, san: &'static str) -> Ply {
-    Ply { from: sq(from), to: sq(to), rook: None, san }
+    Ply { from: sq(from), to: sq(to), rook: None, san, note: None }
 }
+
+const fn castle(king: (&str, &str), rook: (&str, &str), san: &'static str) -> Ply {
+    Ply { from: sq(king.0), to: sq(king.1), rook: Some((sq(rook.0), sq(rook.1))), san, note: None }
+}
+
+impl Ply {
+    const fn note(self, note: &'static str) -> Ply {
+        Ply { note: Some(note), ..self }
+    }
+}
+
+/// The game being replayed: shown before the first move and after the last.
+pub const TITLE: &str = "The Opera Game";
+pub const EVENT: &str = "Morphy - Paris, 1858";
+pub const RESULT: &str = "White wins in 17 moves";
 
 pub const PLIES: [Ply; 33] = [
     ply("e2", "e4", "e4"),
@@ -69,19 +85,19 @@ pub const PLIES: [Ply; 33] = [
     ply("c7", "c6", "c6"),
     ply("c1", "g5", "Bg5"),
     ply("b7", "b5", "b5"),
-    ply("c3", "b5", "Nxb5"),
+    ply("c3", "b5", "Nxb5").note("Knight sacrifice!"),
     ply("c6", "b5", "cxb5"),
     ply("c4", "b5", "Bxb5+"),
     ply("b8", "d7", "Nbd7"),
-    Ply { from: sq("e1"), to: sq("c1"), rook: Some((sq("a1"), sq("d1"))), san: "O-O-O" },
+    castle(("e1", "c1"), ("a1", "d1"), "O-O-O"),
     ply("a8", "d8", "Rd8"),
-    ply("d1", "d7", "Rxd7"),
+    ply("d1", "d7", "Rxd7").note("Rook sacrifice!"),
     ply("d8", "d7", "Rxd7"),
     ply("h1", "d1", "Rd1"),
     ply("e7", "e6", "Qe6"),
     ply("b5", "d7", "Bxd7+"),
     ply("f6", "d7", "Nxd7"),
-    ply("b3", "b8", "Qb8+"),
+    ply("b3", "b8", "Qb8+").note("Queen sacrifice! Check!"),
     ply("d7", "b8", "Nxb8"),
     ply("d1", "d8", "Rd8#"),
 ];
