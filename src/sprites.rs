@@ -22,3 +22,8 @@ pub mod neon {
 pub mod tv {
     include!(concat!(env!("OUT_DIR"), "/tv.rs"));
 }
+
+/// Chess pieces for the `chess` animation; see `build_support/chess.rs`.
+pub mod chess {
+    include!(concat!(env!("OUT_DIR"), "/chess.rs"));
+}

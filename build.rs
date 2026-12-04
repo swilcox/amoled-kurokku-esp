@@ -14,6 +14,12 @@ mod neon;
 mod segments;
 #[path = "build_support/tv.rs"]
 mod tv;
+#[path = "build_support/chess.rs"]
+mod chess;
+// The chess animation's camera, so its pieces are rendered from it.
+#[path = "src/widget/anim/chess/view.rs"]
+#[allow(dead_code)]
+mod chess_view;
 
 /// Font for server-sent text (messages, status lines).
 const TEXT_FONT: &str = "assets/fonts/FiraSans-SemiBold.ttf";
@@ -150,6 +156,7 @@ fn main() {
     analog::generate(root, out, &mut pack, DIAL_FONT, 50.0);
     neon::generate(root, out, &mut pack, "assets/fonts/MPLUSRounded1c-Medium-subset.ttf");
     tv::generate(root, out, &mut pack);
+    chess::generate(root, out, &mut pack);
     pack.finish(out);
 
     // Keep partitions.csv in sync with esp-idf-sys's cmake build dirs.
