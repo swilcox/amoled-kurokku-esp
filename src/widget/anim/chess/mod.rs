@@ -13,7 +13,7 @@
 pub mod game;
 pub mod view;
 
-use self::game::{file, rank, Kind, Played, Position, Square, MEN, PLIES};
+use self::game::{file, rank, Kind, Played, Ply, Position, Square, MEN, PLIES};
 use self::view::{square_center, View, FRAME, HALF, THICK};
 use super::super::{Step, Widget};
 use crate::board::{LCD_H, LCD_W};
@@ -141,15 +141,13 @@ fn king_square(pos: &Position, white: bool) -> Square {
 /// The order men go home after the game: each man not already on its
 /// starting square, with where it stands (None if it was captured) and its
 /// home. A man goes once its home is free; any cycle is broken by order.
-fn reset_plan() -> Vec<(usize, Option<Square>, Square)> {
-    let end = Position::after(PLIES.len());
+fn reset_plan(end: &Position) -> Vec<(usize, Option<Square>, Square)> {
     let home = Position::start();
     let mut occupied = [false; 64];
     for m in end.men.iter().filter(|m| m.alive) {
         occupied[m.square as usize] = true;
     }
-    let mut todo: Vec<usize> =
-        (0..MEN).filter(|&i| !end.men[i].alive || end.men[i].square != home.men[i].square).collect();
+    let mut todo: Vec<usize> = (0..MEN).filter(|&i| end.men[i] != home.men[i]).collect();
     let mut plan = Vec::with_capacity(todo.len());
     while !todo.is_empty() {
         let pick = todo.iter().position(|&i| !occupied[home.men[i].square as usize]).unwrap_or(0);
@@ -164,17 +162,37 @@ fn reset_plan() -> Vec<(usize, Option<Square>, Square)> {
     plan
 }
 
-/// `reset_plan`, worked out once.
-fn plan() -> &'static [(usize, Option<Square>, Square)] {
-    static PLAN: std::sync::OnceLock<Vec<(usize, Option<Square>, Square)>> = std::sync::OnceLock::new();
-    PLAN.get_or_init(reset_plan)
+/// The game's final position.
+fn end() -> &'static Position {
+    static END: std::sync::OnceLock<Position> = std::sync::OnceLock::new();
+    END.get_or_init(|| Position::after(PLIES.len()))
 }
 
-/// The board putting itself back, `t` ms into the reset.
-fn resetting(t: u32) -> [Option<Drawn>; MEN] {
+/// `reset_plan` for this game, worked out once.
+fn plan() -> &'static [(usize, Option<Square>, Square)] {
+    static PLAN: std::sync::OnceLock<Vec<(usize, Option<Square>, Square)>> = std::sync::OnceLock::new();
+    PLAN.get_or_init(|| reset_plan(end()))
+}
+
+/// A man vanishing where it stands (`k` 0→1), the way captured men go.
+fn pop_out(d: &mut Drawn, k: f32) {
+    let k = smooth(k);
+    d.alpha = (255.0 * (1.0 - k)) as u8;
+    d.lift = 0.45 * k;
+}
+
+/// A man appearing where it stands (`k` 0→1), the reverse of `pop_out`.
+fn pop_in(d: &mut Drawn, k: f32) {
+    let k = smooth(k);
+    d.alpha = (255.0 * k) as u8;
+    d.lift = 0.45 * (1.0 - k);
+}
+
+/// The board putting itself back from `end`, `t` ms into the reset.
+fn resetting(end: &Position, plan: &[(usize, Option<Square>, Square)], t: u32) -> [Option<Drawn>; MEN] {
     let home = at_rest(&Position::start(), 255);
-    let mut men = at_rest(&Position::after(PLIES.len()), 255);
-    for (k, &(i, from, to)) in plan().iter().enumerate() {
+    let mut men = at_rest(end, 255);
+    for (k, &(i, from, to)) in plan.iter().enumerate() {
         let start = k as u32 * RESET_STAGGER;
         if t < start {
             continue;
@@ -183,19 +201,64 @@ fn resetting(t: u32) -> [Option<Drawn>; MEN] {
         let mut d = home[i].unwrap();
         if p < 1.0 {
             match from {
+                // A promoted man turns back into a pawn: it vanishes where
+                // it stands and the pawn pops up at home.
+                Some(_) if end.men[i].kind != d.kind => {
+                    if p < 0.5 {
+                        d = men[i].unwrap();
+                        pop_out(&mut d, p * 2.0);
+                    } else {
+                        pop_in(&mut d, p * 2.0 - 1.0);
+                    }
+                }
                 Some(from) => {
                     let hop = hop_height(d.kind, from, to);
                     travel(&mut d, from, to, p, hop);
                 }
                 // Captured men pop back up, the reverse of being taken.
-                None => {
-                    let k = smooth(p);
-                    d.alpha = (255.0 * k) as u8;
-                    d.lift = 0.45 * (1.0 - k);
-                }
+                None => pop_in(&mut d, p),
             }
         }
         men[i] = (d.alpha > 0).then_some(d);
+    }
+    men
+}
+
+/// The men `p` (0→1) of the way through playing `ply` from `before`.
+fn moving(before: &Position, ply: &Ply, p: f32) -> [Option<Drawn>; MEN] {
+    let mut after = before.clone();
+    let Played { mover, captured, rook, promoted, .. } = after.play(ply);
+    let mut men = at_rest(&after, 255);
+    let was = at_rest(before, 255);
+    // A promoting pawn lands by 0.7, then turns into its new piece.
+    let land = if promoted.is_some() { 0.7 } else { 1.0 };
+    let mut d = was[mover].unwrap();
+    if let Some((rook_from, rook_to)) = ply.rook {
+        // Castling: the king steps across, then the rook hops over it.
+        travel(&mut d, ply.from, ply.to, p / 0.6, 0.25);
+        let mut r = was[rook.unwrap()].unwrap();
+        travel(&mut r, rook_from, rook_to, (p - 0.4) / 0.6, 0.9);
+        men[rook.unwrap()] = Some(r);
+    } else {
+        let hop = hop_height(d.kind, ply.from, ply.to);
+        travel(&mut d, ply.from, ply.to, p / land, hop);
+    }
+    if promoted.is_some() && p >= land {
+        let q = (p - land) / (1.0 - land);
+        if q >= 0.5 {
+            d = men[mover].unwrap();
+            pop_in(&mut d, q * 2.0 - 1.0);
+        } else {
+            pop_out(&mut d, q * 2.0);
+        }
+    }
+    men[mover] = (d.alpha > 0).then_some(d);
+    // The captured man (beside the pawn, en passant) pops up and vanishes
+    // as the attacker lands.
+    if let Some(c) = captured {
+        let mut v = was[c].unwrap();
+        pop_out(&mut v, (p / land - 0.72) / 0.28);
+        men[c] = (v.alpha > 0).then_some(v);
     }
     men
 }
@@ -207,52 +270,35 @@ fn frame_at(t: u32) -> Frame {
         return Frame { men: at_rest(&Position::start(), 255), marked: None, check: None, caption: Caption::Title };
     }
     if t >= GAME + HOLD {
-        return Frame { men: resetting(t - GAME - HOLD), marked: None, check: None, caption: Caption::Mate };
+        return Frame { men: resetting(end(), plan(), t - GAME - HOLD), marked: None, check: None, caption: Caption::Mate };
     }
     if t >= GAME {
-        let pos = Position::after(PLIES.len());
+        let pos = end();
         let since = t - GAME;
         let last = PLIES[PLIES.len() - 1];
         // The mated king's square pulses.
         let phase = since as f32 / 1400.0 * core::f32::consts::TAU;
         let glow = (150.0 + 90.0 * phase.sin()) as u8;
         return Frame {
-            men: at_rest(&pos, 255),
+            men: at_rest(pos, 255),
             marked: Some((last.from, last.to)),
-            check: Some((king_square(&pos, false), glow & !7)),
+            check: Some((king_square(pos, false), glow & !7)),
             caption: Caption::Mate,
         };
     }
     let n = ((t - INTRO) / PLY) as usize;
     let into = (t - INTRO) % PLY;
     let ply = &PLIES[n];
-    let mut pos = Position::after(n);
-    let before = pos.clone();
-    let Played { mover, captured, rook } = pos.play(ply);
-    let mut frame = Frame { men: at_rest(&pos, 255), marked: Some((ply.from, ply.to)), check: None, caption: Caption::Ply(n) };
+    let before = Position::after(n);
+    let marked = Some((ply.from, ply.to));
     if into < MOVE {
-        let p = into as f32 / MOVE as f32;
-        let mut d = at_rest(&before, 255)[mover].unwrap();
-        if let Some((rook_from, rook_to)) = ply.rook {
-            // Castling: the king steps across, then the rook hops over it.
-            travel(&mut d, ply.from, ply.to, p / 0.6, 0.25);
-            let mut r = at_rest(&before, 255)[rook.unwrap()].unwrap();
-            travel(&mut r, rook_from, rook_to, (p - 0.4) / 0.6, 0.9);
-            frame.men[rook.unwrap()] = Some(r);
-        } else {
-            let hop = hop_height(d.kind, ply.from, ply.to);
-            travel(&mut d, ply.from, ply.to, p, hop);
-        }
-        frame.men[mover] = Some(d);
-        // The captured man pops up and vanishes as the attacker lands.
-        if let Some(c) = captured {
-            let mut v = at_rest(&before, 255)[c].unwrap();
-            let k = ((p - 0.72) / 0.28).clamp(0.0, 1.0);
-            v.alpha = (255.0 * (1.0 - k)) as u8;
-            v.lift = 0.45 * smooth(k);
-            frame.men[c] = (v.alpha > 0).then_some(v);
-        }
-    } else if ply.san.ends_with('+') {
+        let men = moving(&before, ply, into as f32 / MOVE as f32);
+        return Frame { men, marked, check: None, caption: Caption::Ply(n) };
+    }
+    let mut pos = before;
+    pos.play(ply);
+    let mut frame = Frame { men: at_rest(&pos, 255), marked, check: None, caption: Caption::Ply(n) };
+    if ply.san.ends_with('+') {
         let k = (into - MOVE) as f32 / PAUSE as f32;
         let glow = (230.0 * (k * core::f32::consts::PI).sin()) as u8 & !7;
         frame.check = Some((king_square(&pos, n % 2 == 1), glow));
@@ -280,33 +326,54 @@ fn caption_text(c: Caption) -> (String, String) {
             let ply = &PLIES[n];
             let words = match ply.note {
                 Some(note) => note.into(),
-                None => plain_words(n),
+                None => {
+                    let fits = |w: &String| TEXT_XS.text_width(w) <= LCD_W as i32 - 20;
+                    let forms = plain_words(&Position::after(n), ply);
+                    forms.iter().find(|w| fits(w)).unwrap_or(&forms[forms.len() - 1]).clone()
+                }
             };
             (game::move_label(n), words)
         }
     }
 }
 
-/// A move in words: "Knight takes pawn, check!", "Castles queenside".
-fn plain_words(n: usize) -> String {
-    let ply = &PLIES[n];
-    let mut pos = Position::after(n);
-    let before = pos.clone();
-    let played = pos.play(ply);
+/// A move in words, longest first, each form shorter than the one
+/// before: "Pawn takes knight, promotes to queen, check!", then "Takes
+/// knight and queens, check!", then without the check (the notation line
+/// still shows it).
+fn plain_words(before: &Position, ply: &Ply) -> Vec<String> {
+    let played = before.clone().play(ply);
     let mover = kind_name(before.men[played.mover].kind);
     let san = ply.san.trim_end_matches(['+', '#']);
-    let mut w = match (san, played.captured) {
-        ("O-O-O", _) => "Castles queenside".into(),
-        ("O-O", _) => "Castles kingside".into(),
-        (_, Some(c)) => format!("{mover} takes {}", kind_name(before.men[c].kind).to_lowercase()),
-        (_, None) => format!("{mover} to {}", &san[san.len() - 2..]),
+    let square = san.split('=').next().unwrap_or(san);
+    let to = &square[square.len() - 2..];
+    let ep = if played.en_passant { " en passant" } else { "" };
+    let victim = played.captured.map(|c| kind_name(before.men[c].kind).to_lowercase());
+    let (long, short) = match (san, &victim, played.promoted) {
+        ("O-O-O", ..) => ("Castles queenside".into(), None),
+        ("O-O", ..) => ("Castles kingside".into(), None),
+        (_, Some(v), None) => (format!("{mover} takes {v}{ep}"), (mover == "Pawn").then(|| format!("Takes {v}{ep}"))),
+        (_, None, None) => (format!("{mover} to {to}"), None),
+        (_, v, Some(k)) => {
+            let k = kind_name(k).to_lowercase();
+            let becomes = if k == "queen" { "queens".to_string() } else { format!("becomes a {k}") };
+            match v {
+                Some(v) => (format!("Pawn takes {v}, promotes to {k}"), Some(format!("Takes {v} and {becomes}"))),
+                None => (format!("Pawn promotes to {k}"), Some(format!("Pawn {becomes}"))),
+            }
+        }
     };
-    if ply.san.ends_with('#') {
-        w.push_str(", checkmate!");
+    let check = if ply.san.ends_with('#') {
+        ", checkmate!"
     } else if ply.san.ends_with('+') {
-        w.push_str(", check!");
-    }
-    w
+        ", check!"
+    } else {
+        ""
+    };
+    let short = short.unwrap_or_else(|| long.clone());
+    let mut forms = vec![format!("{long}{check}"), format!("{short}{check}"), short];
+    forms.dedup();
+    forms
 }
 
 /// Per-row tables for the board: where each screen row meets the board's
@@ -867,13 +934,13 @@ mod tests {
 
     #[test]
     fn reset_lands_only_on_free_squares() {
-        let plan = reset_plan();
-        let end = Position::after(PLIES.len());
+        let plan = plan();
+        let end = end();
         assert_eq!(plan.len(), (0..MEN).filter(|&i| end.men[i] != Position::start().men[i]).count());
         assert!(plan.len() <= MEN);
         // Replay the plan: nobody arrives on a square someone still holds.
         let mut at: Vec<Option<Square>> = end.men.iter().map(|m| m.alive.then_some(m.square)).collect();
-        for (i, _, to) in &plan {
+        for (i, _, to) in plan {
             at[*i] = None;
             assert!(!at.contains(&Some(*to)), "{i} lands on an occupied square");
             at[*i] = Some(*to);
@@ -881,6 +948,102 @@ mod tests {
         // Never more than a few men in the air at once.
         let busy = |t: u32| (0..plan.len() as u32).filter(|k| t >= k * RESET_STAGGER && t < k * RESET_STAGGER + RESET_HOP).count();
         assert!((0..reset_ms()).step_by(10).all(|t| busy(t) <= 3));
+    }
+
+    fn mv(from: &str, to: &str, san: &'static str) -> Ply {
+        Ply { from: game::sq(from), to: game::sq(to), rook: None, san, note: None }
+    }
+
+    /// The position after `moves` from the start.
+    fn after(moves: &[Ply]) -> Position {
+        let mut pos = Position::start();
+        moves.iter().for_each(|p| {
+            pos.play(p);
+        });
+        pos
+    }
+
+    /// e4 a6 e5 d5: White can take d5 en passant.
+    fn before_en_passant() -> Position {
+        after(&[mv("e2", "e4", "e4"), mv("a7", "a6", "a6"), mv("e4", "e5", "e5"), mv("d7", "d5", "d5")])
+    }
+
+    /// White's h-pawn on h7, ready to take the g8 knight and promote.
+    fn before_promotion() -> Position {
+        after(&[
+            mv("h2", "h4", "h4"),
+            mv("g7", "g5", "g5"),
+            mv("h4", "g5", "hxg5"),
+            mv("h7", "h6", "h6"),
+            mv("g5", "h6", "gxh6"),
+            mv("a7", "a6", "a6"),
+            mv("h6", "h7", "h7"),
+            mv("a6", "a5", "a5"),
+        ])
+    }
+
+    #[test]
+    fn en_passant_animates_the_pawn_beside() {
+        let before = before_en_passant();
+        let ply = mv("e5", "d6", "exd6");
+        let (white, black) = (8 + 4, 16 + 3);
+        let start = moving(&before, &ply, 0.0);
+        assert_eq!(start[black], at_rest(&before, 255)[black], "the d5 pawn waits");
+        // Late in the move it is rising and fading where it stood, on d5.
+        let late = moving(&before, &ply, 0.9)[black].unwrap();
+        let (x, z) = square_center(3, 4);
+        assert!(late.alpha < 255 && late.lift > 0.0 && (late.x, late.z) == (x, z), "{late:?}");
+        let done = moving(&before, &ply, 1.0);
+        assert_eq!(done[black], None);
+        assert_eq!(done[white].map(|d| (d.x, d.z)), Some(square_center(3, 5)));
+        assert_eq!(plain_words(&before, &ply)[0], "Pawn takes pawn en passant");
+    }
+
+    #[test]
+    fn promotion_turns_the_pawn_into_its_new_piece() {
+        let before = before_promotion();
+        let ply = mv("h7", "g8", "hxg8=Q");
+        let pawn = 8 + 7;
+        let kind = |p: f32| moving(&before, &ply, p)[pawn].map(|d| d.kind);
+        assert_eq!(kind(0.3), Some(Kind::Pawn), "still a pawn in flight");
+        assert_eq!(kind(0.8), Some(Kind::Pawn), "the pawn vanishes on g8");
+        assert_eq!(kind(0.95), Some(Kind::Queen), "the queen appears");
+        let landed = moving(&before, &ply, 1.0)[pawn].unwrap();
+        assert_eq!((landed.kind, landed.alpha, landed.lift), (Kind::Queen, 255, 0.0));
+        assert_eq!(moving(&before, &ply, 0.7)[24 + 6], None, "the knight is gone by the landing");
+        assert_eq!(plain_words(&before, &ply), ["Pawn takes knight, promotes to queen", "Takes knight and queens"]);
+        let push = after(&[mv("a2", "a4", "a4")]);
+        assert_eq!(plain_words(&push, &mv("a4", "a5", "a5")), ["Pawn to a5"]);
+        let mut quiet = before_promotion();
+        quiet.men[24 + 7].alive = false;
+        assert_eq!(
+            plain_words(&quiet, &mv("h7", "h8", "h8=N+")),
+            ["Pawn promotes to knight, check!", "Pawn becomes a knight, check!", "Pawn becomes a knight"]
+        );
+        // Every form a caption can fall back to fits on screen.
+        let fits = |w: &String| TEXT_XS.text_width(w) <= LCD_W as i32 - 20;
+        for (pos, p) in [(&before, ply), (&quiet, mv("h7", "h8", "h8=N+")), (&quiet, mv("h7", "h8", "h8=Q+"))] {
+            assert!(fits(plain_words(pos, &p).last().unwrap()), "{p:?}");
+        }
+        let ep = before_en_passant();
+        assert!(fits(plain_words(&ep, &mv("e5", "d6", "exd6+")).last().unwrap()));
+    }
+
+    #[test]
+    fn a_promoted_man_resets_as_a_pawn() {
+        let mut end = before_promotion();
+        let played = end.play(&mv("h7", "g8", "hxg8=Q"));
+        let plan = reset_plan(&end);
+        let k = plan.iter().position(|&(i, ..)| i == played.mover).unwrap() as u32;
+        let at = |p: f32| resetting(&end, &plan, k * RESET_STAGGER + (p * RESET_HOP as f32) as u32)[played.mover];
+        let early = at(0.25).unwrap();
+        assert_eq!(early.kind, Kind::Queen);
+        assert_eq!((early.x, early.z), square_center(6, 7), "vanishing on g8");
+        let late = at(0.75).unwrap();
+        assert_eq!(late.kind, Kind::Pawn);
+        assert_eq!((late.x, late.z), square_center(7, 1), "appearing on h2");
+        let home = resetting(&end, &plan, plan.len() as u32 * RESET_STAGGER + RESET_HOP);
+        assert_eq!(home, at_rest(&Position::start(), 255));
     }
 
     #[test]
